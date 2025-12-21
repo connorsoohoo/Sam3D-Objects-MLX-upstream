@@ -3,7 +3,7 @@
 Efficient 3D object reconstruction from images on macOS using Metal Performance Shaders (MPS). Gaussian splatting and color baking are not supported.
 
 **Original Image**
-<p align="center">
+<p align="left">
   <img src="images/shutterstock_stylish_kidsroom_1640806567/image.png" width="600"/>
 </p>
 
