@@ -1,11 +1,28 @@
 # SAM 3D Objects for Apple Silicon
 
-Efficient 3D object reconstruction from images on macOS using Metal Performance Shaders (MPS). Guassian splatting and color baking are not supported.
+Efficient 3D object reconstruction from images on macOS using Metal Performance Shaders (MPS). Gaussian splatting and color baking are not supported.
 
-![](demo-1.png)
-![](demo-2.png)
+**Original Image**
+<p align="center">
+  <img src="images/shutterstock_stylish_kidsroom_1640806567/image.png" width="600"/>
+</p>
 
-Based on **SAM 3D** by Meta AI:
+<table>
+<tr>
+<th>Mask</th>
+<th>3D Reconstruction</th>
+</tr>
+<tr>
+<td><img src="images/shutterstock_stylish_kidsroom_1640806567/14.png" width="300"/></td>
+<td><img src="demo-1.png" width="300"/></td>
+</tr>
+<tr>
+<td><img src="images/shutterstock_stylish_kidsroom_1640806567/0.png" width="300"/></td>
+<td><img src="demo-2.png" width="300"/></td>
+</tr>
+</table>
+
+Using **SAM 3D** by Meta AI:
 - [Paper (arXiv)](https://arxiv.org/abs/2511.16624)
 - [Official GitHub](https://github.com/facebookresearch/sam-3d-objects)
 - [Model Weights (Hugging Face)](https://huggingface.co/facebook/sam-3d-objects)
