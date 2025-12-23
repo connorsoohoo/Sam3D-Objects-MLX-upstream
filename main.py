@@ -114,6 +114,7 @@ def run_pipeline(
     inference_steps: int = 12,
     seed: int = 42,
     output_mesh: bool = True,
+    cache_dir: str = None,
     simplify_ratio: float = 0.0,
     load_slat: str = None,
 ):
