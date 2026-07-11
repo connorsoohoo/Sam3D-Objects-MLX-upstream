@@ -98,57 +98,29 @@ def _numpy_to_metal_buffer(arr: np.ndarray, options=0):
     
     # Ensure contiguous C array
     arr = np.ascontiguousarray(arr)
-    
+
     # Create buffer
     buffer = _metal_device.newBufferWithBytes_length_options_(
         arr.tobytes(),
         arr.nbytes,
         options
     )
+    if buffer is None:
+        raise RuntimeError(
+            f"Metal buffer allocation failed ({arr.nbytes} bytes) — likely out of memory"
+        )
     return buffer
 
 def _metal_buffer_to_numpy(buffer, dtype, shape):
     """Read a Metal buffer back to numpy."""
-    import ctypes
-    
-    # Get buffer length and contents pointer
-    length = buffer.length()
-    contents = buffer.contents()
-    
-    # contents can be:
-    # 1. An integer (raw pointer address) 
-    # 2. A PyObjC pointer wrapper object
-    # We need to get the raw integer address
-    
-    if isinstance(contents, int):
-        # Already an integer address
-        ptr_int = contents
-    elif hasattr(contents, '__int__'):
-        # Can be converted to int
-        ptr_int = int(contents)
-    else:
-        # Try treating it directly as a pointer address
-        # On some PyObjC versions, contents() returns an opaque pointer
-        # Use the object's id as a fallback (this is the memory address)
-        try:
-            ptr_int = contents.__pointer__ if hasattr(contents, '__pointer__') else id(contents)
-        except:
-            # Last resort: read via struct
-            import struct
-            # Get raw bytes from buffer using struct
-            raw_bytes = bytes(length)
-            ctypes.memmove(raw_bytes, contents, length)
-            arr = np.frombuffer(raw_bytes, dtype=np.float32).copy()
-            return arr.reshape(shape).astype(dtype)
-    
-    # Create ctypes pointer from address
-    c_ptr = ctypes.cast(ptr_int, ctypes.POINTER(ctypes.c_float))
-    
+    # PyObjC returns an objc.varlist from MTLBuffer.contents(); as_buffer()
+    # exposes it as a memoryview over the shared-storage buffer.
+    # (Deriving a raw pointer from the varlist object is NOT possible — e.g.
+    # id(contents) is the address of the Python wrapper, not the buffer —
+    # and previously caused garbage/NaN reads.)
+    mv = buffer.contents().as_buffer(buffer.length())
     size = int(np.prod(shape))
-    
-    # Create numpy array from buffer 
-    arr = np.ctypeslib.as_array(c_ptr, shape=(size,)).copy()
-    
+    arr = np.frombuffer(mv, dtype=np.float32, count=size).copy()
     return arr.reshape(shape).astype(dtype)
 
 # ============================================================================
@@ -218,9 +190,17 @@ def _build_hash_table_metal(coords: np.ndarray, spatial_shape: Tuple[int, int, i
                             batch_size: int) -> 'objc':
     """Build spatial hash table using Metal kernel."""
     import Metal
-    
+    import objc
+
     _ensure_metal_initialized()
-    
+
+    with objc.autorelease_pool():
+        return _build_hash_table_metal_impl(coords, spatial_shape, batch_size)
+
+
+def _build_hash_table_metal_impl(coords, spatial_shape, batch_size):
+    import Metal
+
     N = coords.shape[0]
     D, H, W = spatial_shape
     table_size = batch_size * D * H * W
@@ -276,9 +256,24 @@ def _sparse_conv_metal(
 ) -> np.ndarray:
     """Execute sparse convolution using Metal kernel."""
     import Metal
-    
+    import objc
+
     _ensure_metal_initialized()
-    
+
+    # Drain autoreleased ObjC objects (command buffers, encoders) per call:
+    # without this, thousands of conv calls accumulate deferred releases and
+    # add real memory pressure during long stage-2 runs.
+    with objc.autorelease_pool():
+        return _sparse_conv_metal_impl(
+            features, coords, weights, bias, hash_table_buffer, spatial_shape, table_size
+        )
+
+
+def _sparse_conv_metal_impl(
+    features, coords, weights, bias, hash_table_buffer, spatial_shape, table_size
+):
+    import Metal
+
     N, C_in = features.shape
     C_out = weights.shape[2]
     
@@ -336,7 +331,10 @@ def _sparse_conv_metal(
     encoder.endEncoding()
     cmd_buffer.commit()
     cmd_buffer.waitUntilCompleted()
-    
+
+    if cmd_buffer.error() is not None:
+        raise RuntimeError(f"Metal sparse conv kernel failed: {cmd_buffer.error()}")
+
     # Read back results
     output = _metal_buffer_to_numpy(output_buffer, np.float32, (N, C_out))
     return output
@@ -414,11 +412,28 @@ class MetalSubMConv3d(nn.Module):
             return x.replace(output)
         return data.replace_feature(output)
     
+    def _forward_1x1(self, data) -> torch.Tensor:
+        """1x1x1 submanifold conv is a per-voxel linear layer; run it directly
+        in torch on the feature device (no Metal kernel / CPU roundtrip)."""
+        features = data.features
+        weight = self.conv.weight.to(device=features.device, dtype=features.dtype)
+        weight = weight.reshape(self.out_channels, self.in_channels)
+        output = features @ weight.t()
+        if self.conv.bias is not None:
+            output = output + self.conv.bias.to(device=features.device, dtype=features.dtype)
+        return output
+
     def _forward_metal(self, data: MetalSparseConvTensor) -> torch.Tensor:
         """Execute using Metal kernels."""
+        if self.kernel_size == 1:
+            return self._forward_1x1(data)
+        if self.kernel_size != 3:
+            # The Metal shader hardcodes 3x3x3 offsets; use the generic path
+            return self._forward_fallback(data)
+
         features = data.features.cpu().numpy().astype(np.float32)
         coords = data.indices.cpu().numpy().astype(np.int32)
-        
+
         # Reshape weights: [C_out, kz, ky, kx, C_in] -> [K=27, C_in, C_out]
         weight = self.conv.weight.detach().cpu().numpy()  # [C_out, 3, 3, 3, C_in]
         weight = weight.transpose(1, 2, 3, 4, 0)  # [3, 3, 3, C_in, C_out]

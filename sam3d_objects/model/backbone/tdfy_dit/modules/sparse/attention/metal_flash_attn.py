@@ -86,60 +86,29 @@ def _ensure_metal_attn_initialized():
 def _numpy_to_metal_buffer(arr: np.ndarray, options=0):
     """Create a Metal buffer from numpy array."""
     import Metal
-    
+
     _ensure_metal_attn_initialized()
     arr = np.ascontiguousarray(arr)
     buffer = _metal_device.newBufferWithBytes_length_options_(
         arr.tobytes(), arr.nbytes, options
     )
+    if buffer is None:
+        raise RuntimeError(
+            f"Metal buffer allocation failed ({arr.nbytes} bytes) — likely out of memory"
+        )
     return buffer
 
 def _metal_buffer_to_numpy(buffer, dtype, shape):
     """Read Metal buffer to numpy."""
-    import ctypes
-    
-    # Get buffer length and contents pointer
-    length = buffer.length()
-    contents = buffer.contents()
+    # PyObjC returns an objc.varlist from MTLBuffer.contents(); as_buffer()
+    # exposes it as a memoryview over the shared-storage buffer.
+    # (Deriving a raw pointer from the varlist object is NOT possible — e.g.
+    # id(contents) is the address of the Python wrapper, not the buffer —
+    # and previously caused garbage reads and segfaults.)
+    mv = buffer.contents().as_buffer(buffer.length())
     size = int(np.prod(shape))
-    
-    if dtype == np.float32:
-        ptr_type = ctypes.c_float
-    elif dtype == np.int32:
-        ptr_type = ctypes.c_int32
-    else:
-        ptr_type = ctypes.c_float
-    
-    # contents can be:
-    # 1. An integer (raw pointer address) 
-    # 2. A PyObjC pointer wrapper object
-    # We need to get the raw integer address
-    
-    if isinstance(contents, int):
-        # Already an integer address
-        ptr_int = contents
-    elif hasattr(contents, '__int__'):
-        # Can be converted to int
-        ptr_int = int(contents)
-    else:
-        # Try treating it directly as a pointer address
-        # On some PyObjC versions, contents() returns an opaque pointer
-        try:
-            ptr_int = contents.__pointer__ if hasattr(contents, '__pointer__') else id(contents)
-        except:
-            # Last resort: read via memmove
-            raw_bytes = bytearray(length)
-            ctypes.memmove((ctypes.c_char * length).from_buffer(raw_bytes), contents, length)
-            arr = np.frombuffer(raw_bytes, dtype=dtype).copy()
-            return arr.reshape(shape)
-    
-    # Create ctypes pointer from address
-    c_ptr = ctypes.cast(ptr_int, ctypes.POINTER(ptr_type))
-    
-    # Create numpy array from buffer 
-    arr = np.ctypeslib.as_array(c_ptr, shape=(size,)).copy()
-    
-    return arr.reshape(shape).astype(dtype)
+    arr = np.frombuffer(mv, dtype=dtype, count=size).copy()
+    return arr.reshape(shape)
 
 # ============================================================================
 # FLASH ATTENTION IMPLEMENTATION
@@ -155,9 +124,23 @@ def metal_flash_attention_block_diag(
 ) -> np.ndarray:
     """Execute block-diagonal flash attention using Metal."""
     import Metal
-    
+    import objc
+
     _ensure_metal_attn_initialized()
-    
+
+    # Drain autoreleased ObjC objects per call to avoid memory buildup over
+    # thousands of attention calls in long diffusion runs.
+    with objc.autorelease_pool():
+        return _metal_flash_attention_block_diag_impl(
+            q, k, v, cu_seqlens_q, cu_seqlens_kv, softmax_scale
+        )
+
+
+def _metal_flash_attention_block_diag_impl(
+    q, k, v, cu_seqlens_q, cu_seqlens_kv, softmax_scale=None
+):
+    import Metal
+
     total_q, num_heads, head_dim = q.shape
     batch_size = len(cu_seqlens_q) - 1
     
@@ -205,7 +188,10 @@ def metal_flash_attention_block_diag(
     encoder.endEncoding()
     cmd_buffer.commit()
     cmd_buffer.waitUntilCompleted()
-    
+
+    if cmd_buffer.error() is not None:
+        raise RuntimeError(f"Metal flash attention kernel failed: {cmd_buffer.error()}")
+
     return _metal_buffer_to_numpy(output_buffer, np.float32, q.shape)
 
 # ============================================================================

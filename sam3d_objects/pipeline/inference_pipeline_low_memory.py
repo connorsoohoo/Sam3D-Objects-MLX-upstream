@@ -701,6 +701,18 @@ class InferencePipelineLowMemory:
                     
                     slat = sp.SparseTensor(coords=coords, feats=slat_raw[0]).to(self.device)
                     slat = slat * self.slat_std.to(self.device) + self.slat_mean.to(self.device)
+
+                    # Regression check: a broken sparse conv backend silently
+                    # yields NaN SLAT features and a 0-vertex mesh downstream.
+                    n_nan = torch.isnan(slat.feats).sum().item()
+                    n_inf = torch.isinf(slat.feats).sum().item()
+                    if n_nan or n_inf:
+                        raise RuntimeError(
+                            f"Stage 2 produced invalid SLAT features: {n_nan} NaN, "
+                            f"{n_inf} Inf out of {slat.feats.numel()} "
+                            f"(SPARSE_BACKEND={sp.BACKEND}). Decoding would silently "
+                            f"produce an empty mesh."
+                        )
             
             # Unload stage 2 models
             delete_model_completely(slat_generator, "slat_generator")

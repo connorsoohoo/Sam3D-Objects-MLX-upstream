@@ -136,18 +136,27 @@ def build_neighbor_map(
     # indices: (N, 4), offsets: (K, 4)
     neighbor_coords = indices_long.unsqueeze(1) + offsets.unsqueeze(0)  # (N, K, 4)
     
-    # Clamp to valid range
+    # Out-of-bounds neighbors contribute zero (spconv semantics).
+    # Clamping them onto boundary voxels would apply kernel weights at the
+    # wrong offsets for voxels on the volume boundary.
+    in_bounds = (
+        (neighbor_coords[..., 1] >= 0) & (neighbor_coords[..., 1] < D) &
+        (neighbor_coords[..., 2] >= 0) & (neighbor_coords[..., 2] < H) &
+        (neighbor_coords[..., 3] >= 0) & (neighbor_coords[..., 3] < W)
+    )  # (N, K)
+
+    # Clamp only to keep the hash lookup in range; masked out below
     neighbor_coords[..., 1] = neighbor_coords[..., 1].clamp(0, D - 1)
     neighbor_coords[..., 2] = neighbor_coords[..., 2].clamp(0, H - 1)
     neighbor_coords[..., 3] = neighbor_coords[..., 3].clamp(0, W - 1)
-    
+
     # Look up neighbor indices
     neighbor_hashes = coord_to_hash(neighbor_coords)  # (N, K)
     neighbor_hashes = neighbor_hashes.clamp(0, max_hash - 1)
     neighbor_indices = hash_to_idx[neighbor_hashes]  # (N, K)
-    
+
     # Create mask for valid neighbors
-    neighbor_mask = neighbor_indices >= 0  # (N, K)
+    neighbor_mask = (neighbor_indices >= 0) & in_bounds  # (N, K)
     
     # Replace -1 with 0 for gathering (will be masked out)
     neighbor_indices = neighbor_indices.clamp(min=0)
