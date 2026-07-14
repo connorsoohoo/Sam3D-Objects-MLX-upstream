@@ -1,6 +1,6 @@
 # SAM 3D Objects for Apple Silicon
 
-Efficient 3D object reconstruction from images on macOS using Metal Performance Shaders (MPS). Gaussian splatting and color baking are not supported.
+Efficient 3D object reconstruction from images on macOS using Metal Performance Shaders (MPS). Meshes are colored on Apple Silicon with **no CUDA** — per-vertex color by default, or a baked UV texture atlas (`--bake`) sourced from the mesh vertex colors or the denser Gaussian appearance field.
 
 **Original Image**
 <p align="left">
@@ -69,6 +69,11 @@ uv run python main.py \
 | `--steps` | Diffusion steps (default: 12) |
 | `--mesh` | Output a full smooth GLB mesh |
 | `--output` | File path for results (.glb, .stl) |
+| `--bake` | Bake a UV texture atlas instead of per-vertex color (portable, no CUDA) |
+| `--bake-source` | Texture color source: `gaussian` (default, higher fidelity) or `vertex` |
+| `--texture-size` | Baked texture edge length in pixels (default: 2048) |
+
+By default the mesh is exported with **per-vertex color** (the mesh decoder already predicts it). Pass `--bake` to instead bake a **UV texture atlas** — either from the vertex colors (`--bake-source vertex`) or, higher fidelity, from the decoded **Gaussian** appearance field (`--bake-source gaussian`, the default). Both bake paths are pure-Python/Metal (xatlas UV unwrap + a software rasterizer + cv2 seam inpaint) — no CUDA. Baking defaults to `--simplify 0.9` because the rasterizer is slow on full-res meshes.
 
 ## Structure
 ```

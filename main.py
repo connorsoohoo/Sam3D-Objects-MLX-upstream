@@ -115,12 +115,15 @@ def run_pipeline(
     seed: int = 42,
     output_mesh: bool = True,
     cache_dir: str = None,
-    simplify_ratio: float = 0.0,
+    simplify_ratio: float = None,
     load_slat: str = None,
+    texture_bake: bool = False,
+    texture_bake_source: str = "gaussian",
+    texture_size: int = 2048,
 ):
     """
     Run SAM-3D pipeline: image + mask -> 3D mesh.
-    
+
     Args:
         image_path: Path to input image
         mask_path: Path to mask file (PNG/JPG)
@@ -131,10 +134,24 @@ def run_pipeline(
         seed: Random seed for reproducibility
         output_mesh: If True, run full pipeline for smooth mesh. If False, voxels only.
         cache_dir: Directory to cache intermediate outputs (SLAT). Second run will skip Stages 0-2.
-        simplify_ratio: Ratio of triangles to remove (0.0=none, 0.95=heavy).
+        simplify_ratio: Ratio of triangles to remove (0.0=none, 0.95=heavy). None picks a
+            default: 0.9 when baking a texture (the portable rasterizer is slow on a full-res
+            mesh), 0.0 otherwise (max geometry quality for vertex color).
         load_slat: Path to a cached SLAT .pt file to load (skips stages 0-2).
+        texture_bake: If True, bake a UV texture atlas instead of per-vertex color.
+        texture_bake_source: "gaussian" (decode the Gaussian appearance rep) or "vertex".
+        texture_size: Baked texture edge length in pixels.
     """
     from sam3d_objects.pipeline.inference_pipeline_low_memory import InferencePipelineLowMemory
+
+    # Resolve the simplification default. Baking rasterizes every face into the UV
+    # atlas in pure Python, so a full-res mesh (hundreds of K faces) is very slow;
+    # default to 0.9 when baking. Vertex color needs no simplification.
+    if simplify_ratio is None:
+        simplify_ratio = 0.9 if texture_bake else 0.0
+        if texture_bake:
+            print(f"[INFO] --bake: defaulting to --simplify {simplify_ratio} "
+                  f"(pass --simplify 0 for full-res, much slower)")
     
     print("=" * 60)
     print("SAM-3D MPS Pipeline")
@@ -206,6 +223,9 @@ def run_pipeline(
         decode_formats=["mesh"] if output_mesh else [],
         simplify_ratio=simplify_ratio,
         load_slat=load_slat,
+        texture_bake=texture_bake,
+        texture_bake_source=texture_bake_source,
+        texture_size=texture_size,
     )
     
     t_total = time.perf_counter() - t_start
@@ -311,8 +331,10 @@ def main():
     parser.add_argument(
         "--simplify",
         type=float,
-        default=0.0,
-        help="Mesh simplification ratio (0.0=none, 0.95=heavy). Default: 0.0 for max quality."
+        default=None,
+        help="Mesh simplification ratio (0.0=none, 0.95=heavy). Default: 0.0 normally, "
+             "or 0.9 when --bake (the portable texture rasterizer is slow on full-res meshes). "
+             "Pass an explicit value (including 0) to override."
     )
     parser.add_argument(
         "--load-slat",
@@ -320,7 +342,25 @@ def main():
         default=None,
         help="Load a cached SLAT .pt file (skips stages 0-2, only runs mesh decoding)"
     )
-    
+    parser.add_argument(
+        "--bake",
+        action="store_true",
+        help="Bake a UV texture atlas (portable, no CUDA) instead of per-vertex color."
+    )
+    parser.add_argument(
+        "--bake-source",
+        choices=["gaussian", "vertex"],
+        default="gaussian",
+        help="Color source for --bake: 'gaussian' (decodes the Gaussian appearance rep, higher "
+             "fidelity) or 'vertex' (mesh vertex colors). Default: gaussian."
+    )
+    parser.add_argument(
+        "--texture-size",
+        type=int,
+        default=2048,
+        help="Baked texture edge length in pixels (default: 2048)."
+    )
+
     args = parser.parse_args()
     
     if not args.mask and not args.mask_dir:
@@ -348,6 +388,9 @@ def main():
         cache_dir=args.cache_dir,
         simplify_ratio=args.simplify,
         load_slat=args.load_slat,
+        texture_bake=args.bake,
+        texture_bake_source=args.bake_source,
+        texture_size=args.texture_size,
     )
 
 

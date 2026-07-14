@@ -465,6 +465,9 @@ class InferencePipelineLowMemory:
         use_cache: bool = True,
         simplify_ratio: float = 0.0,
         load_slat: str = None,
+        texture_bake: bool = False,
+        texture_bake_source: str = "gaussian",
+        texture_size: int = 2048,
     ) -> dict:
         """
         Run the full inference pipeline with sequential model loading.
@@ -742,9 +745,13 @@ class InferencePipelineLowMemory:
         # ========================
         logger.info("[LOW-MEM] === STAGE 3: Decoding ===")
         
-        formats = decode_formats or self.decode_formats
+        formats = list(decode_formats or self.decode_formats)
+        # A Gaussian-sourced texture bake needs the Gaussian appearance rep decoded
+        # alongside the mesh.
+        if texture_bake and texture_bake_source == "gaussian" and "gaussian" not in formats:
+            formats.append("gaussian")
         outputs = {}
-        
+
         if "mesh" in formats:
             # Chunked mesh decoding to fit in 48GB RAM
             # The mesh decoder expands 25K→1.5M voxels, requiring ~60GB
@@ -783,14 +790,34 @@ class InferencePipelineLowMemory:
             log_memory("After mesh decoding")
         
         if "gaussian" in formats:
-            # Load GS decoder
+            # Load GS decoder. Unlike the mesh decoder this is light (a transformer
+            # over the sparse SLAT tokens, no full-res voxel expansion).
+            logger.info("[LOW-MEM] Loading gaussian decoder...")
             slat_decoder_gs = self._load_model(
                 "slat_decoder_gs_config_path", "slat_decoder_gs_ckpt_path"
+            ).float()
+            # The base SparseTransformer forward casts activations to self.dtype
+            # (float16 per config); .float() converts params but not that flag, so
+            # also flip the torso to fp32 to avoid a Half/Float matmul mismatch
+            # (which surfaces as a hard Metal assertion on MPS).
+            if hasattr(slat_decoder_gs, "convert_to_fp32"):
+                slat_decoder_gs.convert_to_fp32()
+
+            # Decode on the same device the SLAT already lives on (MPS after the
+            # mesh branch); the decoder's perturbation buffer is auto-registered on
+            # that device too, so staying there avoids CPU/MPS tensor mixing.
+            slat_decoder_gs.to(slat.device)
+            slat_gs = slat if slat.feats.dtype == torch.float32 else sp.SparseTensor(
+                coords=slat.coords, feats=slat.feats.float()
             )
-            
+
             with torch.no_grad():
-                outputs["gaussian"] = slat_decoder_gs(slat)
-            
+                outputs["gaussian"] = slat_decoder_gs(slat_gs)
+                if len(outputs["gaussian"]) > 0:
+                    logger.info(
+                        f"[LOW-MEM] Decoded gaussian: {outputs['gaussian'][0].get_xyz.shape[0]} gaussians"
+                    )
+
             delete_model_completely(slat_decoder_gs, "slat_decoder_gs")
             slat_decoder_gs = None
             force_gc()
@@ -798,23 +825,38 @@ class InferencePipelineLowMemory:
         
         # Post-process outputs
         if "mesh" in outputs:
-            # Check if gaussian representation is available for texture baking
-            app_rep = outputs.get("gaussian", [None])[0]
-            # If no gaussian representation, skip texture baking and use vertex colors
-            effective_texture_baking = with_texture_baking and app_rep is not None
-            effective_use_vertex_color = use_vertex_color or app_rep is None
-            
-            logger.info(f"[LOW-MEM] Post-processing mesh (simplify={simplify_ratio})...")
+            gaussian_rep = outputs.get("gaussian", [None])[0]
+
+            # Decide the color path (all portable — no CUDA rasterizer):
+            #   texture_bake=False  -> per-vertex color on the mesh.
+            #   texture_bake=True   -> bake a UV texture atlas, from the Gaussian
+            #                          color field (source="gaussian") or from mesh
+            #                          vertex colors (source="vertex").
+            do_bake = texture_bake
+            bake_source = texture_bake_source
+            if do_bake and bake_source == "gaussian" and gaussian_rep is None:
+                logger.warning(
+                    "[LOW-MEM] Gaussian rep unavailable; falling back to vertex-color bake"
+                )
+                bake_source = "vertex"
+
+            app_rep = gaussian_rep if (do_bake and bake_source == "gaussian") else None
+
+            logger.info(
+                f"[LOW-MEM] Post-processing mesh (simplify={simplify_ratio}, "
+                f"texture_bake={do_bake}, source={bake_source if do_bake else 'vertex-color'})..."
+            )
             glb = postprocessing_utils.to_glb(
                 app_rep,
                 outputs["mesh"][0],
                 simplify=simplify_ratio,
-                texture_size=2048,  # Increased texture size for quality
+                texture_size=texture_size,
                 verbose=True,
                 with_mesh_postprocess=with_mesh_postprocess,
-                with_texture_baking=effective_texture_baking,
-                use_vertex_color=effective_use_vertex_color,
-                rendering_engine="pytorch3d",
+                with_texture_baking=do_bake,
+                use_vertex_color=not do_bake,
+                bake_backend="portable",
+                bake_source=bake_source,
             )
             outputs["glb"] = glb
         

@@ -675,6 +675,176 @@ def bake_texture(
     return texture
 
 
+def _resample_vertex_colors(orig_vertices, orig_colors, new_vertices):
+    """Transfer per-vertex RGB onto a possibly decimated / re-indexed vertex set.
+
+    ``postprocess_mesh`` simplifies and re-indexes vertices, so colors indexed to
+    the *original* vertex set no longer align. We transfer by nearest original
+    vertex position (albedo is locally smooth, so nearest-neighbor is clean). When
+    the vertex set is unchanged (e.g. simplify=0, no holes filled) this is an
+    identity map, so byte-for-byte behavior is preserved on that path.
+
+    Args:
+        orig_vertices (np.array): original vertices, shape (V0, 3).
+        orig_colors (np.array): original per-vertex color in [0, 1] or [0, 255], shape (V0, >=3).
+        new_vertices (np.array): postprocessed vertices, shape (V, 3).
+
+    Returns:
+        np.uint8 array of shape (V, 4) RGBA suitable for ``trimesh`` vertex_colors.
+    """
+    from scipy.spatial import cKDTree
+
+    colors = np.asarray(orig_colors, dtype=np.float32)[:, :3]
+    # FlexiCubes emits sigmoid colors in [0, 1]; tolerate a [0, 255] source too.
+    if colors.size and colors.max() > 1.0 + 1e-3:
+        colors = colors / 255.0
+    colors = np.clip(colors, 0.0, 1.0)
+
+    if new_vertices.shape[0] == orig_vertices.shape[0] and np.array_equal(
+        new_vertices, orig_vertices
+    ):
+        idx = np.arange(new_vertices.shape[0])
+    else:
+        _, idx = cKDTree(orig_vertices).query(new_vertices, k=1)
+
+    rgb = (colors[idx] * 255.0).round().astype(np.uint8)
+    alpha = np.full((rgb.shape[0], 1), 255, dtype=np.uint8)
+    return np.concatenate([rgb, alpha], axis=1)
+
+
+# Spherical-harmonics DC → RGB constant (SH band 0). color = 0.5 + SH_C0 * f_dc
+SH_C0 = 0.28209479177387814
+
+
+def rasterize_uv_barycentric(uvs: np.array, faces: np.array, texture_size: int):
+    """Rasterize a UV atlas into per-texel (face id, barycentric weights).
+
+    A pure-numpy software rasterizer — no CUDA / nvdiffrast — used to bake a
+    texture on Apple Silicon. UV convention matches glTF/trimesh: u→column,
+    v→row with the image top at v=1.
+
+    Args:
+        uvs (np.array): per-vertex UVs in [0, 1], shape (V, 2).
+        faces (np.array): triangle vertex indices, shape (F, 3).
+        texture_size (int): output texture edge length S.
+
+    Returns:
+        face_id (np.int32, (S, S)): covering face per texel, -1 where empty.
+        bary (np.float32, (S, S, 3)): barycentric weights per texel.
+    """
+    S = int(texture_size)
+    face_id = np.full((S, S), -1, dtype=np.int32)
+    bary = np.zeros((S, S, 3), dtype=np.float32)
+
+    # UV → pixel coords (x = column, y = row).
+    px = np.empty_like(uvs, dtype=np.float64)
+    px[:, 0] = uvs[:, 0] * (S - 1)
+    px[:, 1] = (1.0 - uvs[:, 1]) * (S - 1)
+    tri = px[faces]  # (F, 3, 2)
+
+    for f in range(faces.shape[0]):
+        p0, p1, p2 = tri[f]
+        minx = max(int(np.floor(min(p0[0], p1[0], p2[0]))), 0)
+        maxx = min(int(np.ceil(max(p0[0], p1[0], p2[0]))), S - 1)
+        miny = max(int(np.floor(min(p0[1], p1[1], p2[1]))), 0)
+        maxy = min(int(np.ceil(max(p0[1], p1[1], p2[1]))), S - 1)
+        if minx > maxx or miny > maxy:
+            continue
+        denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1])
+        if abs(denom) < 1e-12:
+            continue
+        gx, gy = np.meshgrid(
+            np.arange(minx, maxx + 1), np.arange(miny, maxy + 1)
+        )
+        w0 = ((p1[1] - p2[1]) * (gx - p2[0]) + (p2[0] - p1[0]) * (gy - p2[1])) / denom
+        w1 = ((p2[1] - p0[1]) * (gx - p2[0]) + (p0[0] - p2[0]) * (gy - p2[1])) / denom
+        w2 = 1.0 - w0 - w1
+        inside = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
+        if not inside.any():
+            continue
+        rows = gy[inside]
+        cols = gx[inside]
+        face_id[rows, cols] = f
+        bary[rows, cols, 0] = w0[inside]
+        bary[rows, cols, 1] = w1[inside]
+        bary[rows, cols, 2] = w2[inside]
+
+    return face_id, bary
+
+
+def _gaussian_xyz_colors(gaussian: Gaussian):
+    """Return (xyz (G,3), rgb (G,3) in [0,1]) from a Gaussian's SH-DC color."""
+    xyz = gaussian.get_xyz.detach().float().cpu().numpy()
+    dc = gaussian.get_features.detach().float().cpu().numpy()
+    dc = dc.reshape(dc.shape[0], -1)[:, :3]
+    rgb = np.clip(0.5 + SH_C0 * dc, 0.0, 1.0)
+    return xyz, rgb
+
+
+def bake_texture_portable(
+    vertices: np.array,
+    faces: np.array,
+    uvs: np.array,
+    texture_size: int = 1024,
+    vert_colors: Optional[np.array] = None,
+    gaussian: Optional[Gaussian] = None,
+    inpaint: bool = True,
+    verbose: bool = False,
+) -> np.array:
+    """Bake a UV texture on Apple Silicon without any CUDA rasterizer.
+
+    Two color sources:
+      * ``vert_colors`` (Phase 2): barycentric interpolation of per-vertex RGB.
+      * ``gaussian`` (Phase 3): each covered texel maps to a 3D surface point;
+        color = nearest Gaussian's SH-DC color (denser than mesh vertices).
+
+    Args:
+        vertices (np.array): mesh vertices, shape (V, 3), in the same frame as ``gaussian``.
+        faces (np.array): triangles, shape (F, 3).
+        uvs (np.array): per-vertex UVs in [0, 1], shape (V, 2).
+        texture_size (int): texture edge length.
+        vert_colors (np.array | None): per-vertex RGB in [0, 1], shape (V, 3).
+        gaussian (Gaussian | None): appearance source for the nearest-neighbor bake.
+        inpaint (bool): fill uncovered texels (atlas seams) with cv2 Telea.
+
+    Returns:
+        np.uint8 texture, shape (S, S, 3).
+    """
+    from scipy.spatial import cKDTree
+
+    S = int(texture_size)
+    if verbose:
+        logger.info(f"[portable-bake] rasterizing {faces.shape[0]} faces into {S}x{S} atlas")
+    face_id, bary = rasterize_uv_barycentric(uvs, faces, S)
+    covered = face_id >= 0
+    tex = np.zeros((S, S, 3), dtype=np.float32)
+
+    if covered.any():
+        fids = face_id[covered]
+        b = bary[covered][:, :, None]          # (M, 3, 1)
+        tri_v = faces[fids]                     # (M, 3) vertex indices
+
+        if gaussian is not None:
+            pts = (vertices[tri_v] * b).sum(axis=1)        # (M, 3) surface points
+            gxyz, grgb = _gaussian_xyz_colors(gaussian)
+            _, idx = cKDTree(gxyz).query(pts, k=1)
+            colors = grgb[idx]
+        else:
+            vc = np.asarray(vert_colors, dtype=np.float32)[:, :3]
+            if vc.size and vc.max() > 1.0 + 1e-3:
+                vc = vc / 255.0
+            vc = np.clip(vc, 0.0, 1.0)
+            colors = (vc[tri_v] * b).sum(axis=1)           # (M, 3)
+
+        tex[covered] = colors
+
+    tex = np.clip(tex * 255.0, 0, 255).astype(np.uint8)
+    if inpaint:
+        mask = (~covered).astype(np.uint8)
+        tex = cv2.inpaint(tex, mask, 3, cv2.INPAINT_TELEA)
+    return tex
+
+
 def to_glb(
     app_rep: Union[Strivec, Gaussian],
     mesh: MeshExtractResult,
@@ -688,6 +858,8 @@ def to_glb(
     with_texture_baking=True,
     use_vertex_color=False,
     rendering_engine: str = "nvdiffrast",  # nvdiffrast OR "pytorch3d"
+    bake_backend: str = "render",  # "render" (CUDA multi-view) OR "portable" (CPU/MPS)
+    bake_source: str = "gaussian",  # portable bake color source: "gaussian" OR "vertex"
 ) -> trimesh.Trimesh:
     """
     Convert a generated asset to a glb file.
@@ -704,7 +876,13 @@ def to_glb(
     """
     vertices = mesh.vertices.float().cpu().numpy()
     faces = mesh.faces.cpu().numpy()
-    vert_colors = mesh.vertex_attrs[:, :3].cpu().numpy()
+    _has_vert_colors = (
+        getattr(mesh, "vertex_attrs", None) is not None
+        and mesh.vertex_attrs.shape[0] == vertices.shape[0]
+        and mesh.vertex_attrs.shape[-1] >= 3
+    )
+    vert_colors = mesh.vertex_attrs[:, :3].float().cpu().numpy() if _has_vert_colors else None
+    orig_vertices = vertices.copy()
 
     if with_mesh_postprocess:
         # mesh postprocess
@@ -724,32 +902,59 @@ def to_glb(
             verbose=verbose,
         )
 
-    if with_texture_baking:
-        # parametrize mesh
-        vertices, faces, uvs = parametrize_mesh(vertices, faces)
-        logger.info("Baking texture ...")
+    # Phase 1: carry decoded per-vertex color through the postprocess vertex
+    # remap so the exported GLB is colored instead of flat gray. Only when we are
+    # not baking a UV texture (which supersedes vertex color).
+    resampled_colors = None
+    if use_vertex_color and not with_texture_baking and vert_colors is not None and vertices.size != 0:
+        resampled_colors = _resample_vertex_colors(orig_vertices, vert_colors, vertices)
 
-        # bake texture
-        observations, extrinsics, intrinsics = render_multiview(
-            app_rep, resolution=1024, nviews=100
-        )
-        masks = [np.any(observation > 0, axis=-1) for observation in observations]
-        extrinsics = [extrinsics[i].cpu().numpy() for i in range(len(extrinsics))]
-        intrinsics = [intrinsics[i].cpu().numpy() for i in range(len(intrinsics))]
-        texture = bake_texture(
-            vertices,
-            faces,
-            uvs,
-            observations,
-            masks,
-            extrinsics,
-            intrinsics,
-            texture_size=texture_size,
-            mode="opt",
-            lambda_tv=0.01,
-            verbose=verbose,
-            rendering_engine=rendering_engine
-        )
+    if with_texture_baking:
+        # parametrize mesh (xatlas; CPU, portable)
+        vertices, faces, uvs = parametrize_mesh(vertices, faces)
+        logger.info(f"Baking texture (backend={bake_backend}, source={bake_source}) ...")
+
+        if bake_backend == "portable":
+            # Apple-Silicon path: no CUDA rasterizer, no multi-view render.
+            if bake_source == "gaussian" and isinstance(app_rep, Gaussian):
+                texture = bake_texture_portable(
+                    vertices, faces, uvs, texture_size,
+                    gaussian=app_rep, verbose=verbose,
+                )
+            else:
+                # Phase 2: bake per-vertex color. Colors are indexed to the
+                # original vertex set; transfer them onto the parametrized
+                # vertices by position first.
+                vc = None
+                if vert_colors is not None:
+                    vc = _resample_vertex_colors(orig_vertices, vert_colors, vertices)[:, :3].astype(np.float32) / 255.0
+                texture = bake_texture_portable(
+                    vertices, faces, uvs, texture_size,
+                    vert_colors=vc, verbose=verbose,
+                )
+        else:
+            # Upstream CUDA path: render the appearance rep from many views and
+            # optimize a texture to match.
+            observations, extrinsics, intrinsics = render_multiview(
+                app_rep, resolution=1024, nviews=100
+            )
+            masks = [np.any(observation > 0, axis=-1) for observation in observations]
+            extrinsics = [extrinsics[i].cpu().numpy() for i in range(len(extrinsics))]
+            intrinsics = [intrinsics[i].cpu().numpy() for i in range(len(intrinsics))]
+            texture = bake_texture(
+                vertices,
+                faces,
+                uvs,
+                observations,
+                masks,
+                extrinsics,
+                intrinsics,
+                texture_size=texture_size,
+                mode="opt",
+                lambda_tv=0.01,
+                verbose=verbose,
+                rendering_engine=rendering_engine
+            )
         texture = Image.fromarray(texture)
         material = trimesh.visual.material.PBRMaterial(
             roughnessFactor=1.0,
@@ -770,6 +975,8 @@ def to_glb(
             remap[np.where(valid_v)[0]] = np.arange(int(valid_v.sum()), dtype=np.int64)
             faces = remap[faces]
             vertices = vertices[valid_v]
+            if resampled_colors is not None:
+                resampled_colors = resampled_colors[valid_v]
 
     # rotate mesh (from z-up to y-up)
     # Avoid numpy matmul here: BLAS implementations can emit divide-by-zero/overflow warnings
@@ -782,19 +989,17 @@ def to_glb(
         vertices[:, 1] = z
         vertices[:, 2] = -y
 
-    if not with_mesh_postprocess and not with_texture_baking and use_vertex_color:
-        mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
-        mesh.visual.vertex_colors = vert_colors
-    else:
+    if with_texture_baking:
         mesh = trimesh.Trimesh(
             vertices,
             faces,
-            visual=(
-                trimesh.visual.TextureVisuals(uv=uvs, material=material)
-                if with_texture_baking
-                else None
-            ),
+            visual=trimesh.visual.TextureVisuals(uv=uvs, material=material),
         )
+    elif resampled_colors is not None:
+        mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+        mesh.visual.vertex_colors = resampled_colors
+    else:
+        mesh = trimesh.Trimesh(vertices, faces)
 
     return mesh
 
